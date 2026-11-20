@@ -212,7 +212,40 @@
 
 `ph_save_requirement` · `ph_get_requirement` · `ph_list_requirements` · `ph_list_projects` ·
 `ph_log_work`（新增/编辑）· `ph_link`（链接 add/remove/list）· `ph_brief`（需求简报/提示词）·
-`ph_search` · `ph_scan_sessions` · `ph_report` · `ph_archive` · `ph_doc_title`
+`ph_search` · `ph_scan_sessions` · `ph_report` · `ph_archive` · `ph_doc_title` ·
+`ph_evidence`（需求证据池：似然比 → 后验，见 §7.1；与 `ph_review` 的相关度加权口径分开）
+
+### 7.1 证据池（`ph_evidence`，M4）
+
+**两套口径刻意并存，互不替代**（`ph_review` 的 `WEIGHT` 一个都不改）：
+
+| | `ph_review` 的相关度加权 | `ph_evidence` 的似然比 |
+| --- | --- | --- |
+| 数值含义 | 证据强度**排序**（figma 5 / module 4 / design 3 / projectPlatform 2 / keyword 1） | **概率**（LR 与后验 p） |
+| 能相加吗 | 不能当置信度（5+4 ≠ 很可能是同一件事） | 能连续推进（`p_before → p_after`） |
+| 回答的问题 | 「哪几条历史需求最相关」 | 「这条证据把该判断成立的把握推了多少」 |
+
+公式（`lib/likelihood.js`，纯函数，对齐 outer-brain `belief.mjs`）：
+
+```
+LR(pTrue, pFalse) = clamp(pTrue / pFalse, 1/50, 50)      # LR_CAP = 50 —— 纯数学层，不管值域
+step(lr, w)       = w * ln(lr)
+nextP(p, lr, w)   = clamp(sigmoid(logit(p) + step(lr, w)), 0.01, 0.99)
+W_RECEIPT         = { verified: 1.0, artifact: 0.6, none: 0 }
+噪声带             = 开区间 (LR_NOISE_LOW=1/1.25, LR_NOISE_HIGH=1.25) → 拒收
+```
+
+**五道闸**（任一不过就 `{ ok:false, reason }` 且**不写库**；`LR()` 是数学层，值域由 `admit` 管）：
+
+1. `receipt` 不是**非空字符串** → 拒收（`0` / `false` / `{}` 不算回执）；
+2. `pTrue` / `pFalse` 缺失、非有限数，或**不在 `(0,1]`** → 拒收（`pTrue=pFalse=0` 单独按「两个世界都不可能出现 = 没有信息」拒收，**不许**被兜成「最强反驳」）；
+3. `LR` 落噪声带 `(0.8, 1.25)` → 拒收（开区间：正好 1.25 / 0.8 是收的）；
+4. 回执等级 `none`、不认识、或**显式空串** → 拒收（省略才是默认 `artifact`）；
+5. `direction` 与 `LR>1`·`LR<1` 不一致（含非法值/空串）→ 拒收（防「填反了朝反方向推」）。
+
+表 `requirement_evidence`（迁移 v15，`CREATE ... IF NOT EXISTS` + 逐列 `PRAGMA` 兜底 → 可重入）：
+`id · requirement_id · claim · evidence_class · receipt · p_true · p_false · lr · weight · p_before · p_after · created_at`。
+**不另存汇总列**：该需求当前后验 = 最新一条证据的 `p_after`（写一条覆盖一次），避免汇总值与证据链两处真相漂移。
 
 ## 8. 面板（lib/client.js）
 
