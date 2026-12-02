@@ -92,7 +92,7 @@ async function main() {
 
   if (cmd === 'projects') {
     const list = store.listProjects({ cwd: flags.cwd ?? process.cwd() })
-    const cands = store.candidateProjects(flags.cwd ?? process.cwd())
+    const cands = await store.candidateProjects(flags.cwd ?? process.cwd())
     return out(
       { projects: list, candidates: cands },
       [

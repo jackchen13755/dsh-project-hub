@@ -1,19 +1,20 @@
 /**
- * P1：需求 ↔ 代码 影响索引（DESIGN.md §9.2）。
+ * lib/git-index.js —— P1 需求 ↔ 代码影响索引（DESIGN.md §9.2）。
  *
- * 关键验证点：
- *   ① 需求号抽取要认本团队真实的提交写法（`（#5829）`、`fix(5823+5824)`、`feat: 5693 lf …`、`feature/20260922-log-lock-5829`）；
- *   ② 年份（1900–2099 的 4 位数）不能被当成需求号；
- *   ③ **在真实 git 仓库上跑一遍**（不是 mock）：建仓库→提交→扫描→落库→查询，
- *      并核对「带号覆盖率」这个唯一输入约束。
+ * 本文件是 `test/code-index.test.js` 的镜像迁移（lib/git-index.js → test/lib/git-index.test.js），
+ * 既有断言一条不丢，只因为同步→异步而加 `await`；新增三段：
+ *   ① 异步扫描不阻塞事件循环（假 git 每条 300ms，采样 max lag < 250ms）；
+ *   ② 变异自检：同一工作负载换成同步阻塞 exec（execFileSync 版本）必须把环卡住 > 250ms，
+ *      证明 ① 的断言真的会红；
+ *   ③ 超时 / 非零退出 / 单条命令失败都只降级，不整轮抛错。
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
-import { branchRequirementNo, extractNosFromText, groupTouchesByModule, moduleOf, parseGitLog, scanGitRepo, usefulPath } from '../lib/git-index.js'
-import { openStore, useTempHome } from './helpers.js'
+import { gitHead, branchRequirementNo, extractNosFromText, groupTouchesByModule, moduleOf, parseGitLog, readMergeLandings, scanGitRepo, usefulPath } from '../../lib/git-index.js'
+import { openStore, useTempHome } from '../helpers.js'
 
 let tmp = null
 let store = null
@@ -119,7 +120,7 @@ test('真实 git 仓库：扫描 → 需求↔文件索引 + 覆盖率 + 按模�
     { date: '2026-09-03', path: 'isomorph/views/LostAndFound/locales/zh.json', subject: 'chore(i18n): 补齐文案' },
     { date: '2026-09-04', path: 'isomorph/models/LostAndFound/index.ts', subject: 'feat: 5693 lf 搜索日期范围调整' },
   ])
-  const project = store.upsertProject({ id: 'repo-a', name: 'repo-a', root })  // ⚠️ ensureProject 收的是「引用字符串」，建项目要用 upsertProject
+  const project = store.upsertProject({ id: 'repo-a', name: 'repo-a', root }) // ⚠️ ensureProject 收的是「引用字符串」，建项目要用 upsertProject
 
   const scan = await store.scanCode({ project: project.id, sinceDays: 3650 })
   const row = scan.results[0]
@@ -176,8 +177,8 @@ test('没有本地目录的项目：如实报跳过，不抛错', async () => {
   assert.equal(store.listCodeTouches('6001').length, 0)
 })
 
-test('scanGitRepo：非 git 目录返回 ok=false 并带原因', () => {
-  const result = scanGitRepo(join(tmp.dir, 'not-a-repo'))
+test('scanGitRepo：非 git 目录返回 ok=false 并带原因（异步，不抛）', async () => {
+  const result = await scanGitRepo(join(tmp.dir, 'not-a-repo'))
   assert.equal(result.ok, false)
   assert.match(result.error, /不是 git 仓库/)
 })
@@ -243,4 +244,132 @@ test('聚合要能吃「入库的 snake_case 行」（接口/工具都读它）'
   assert.equal(grouped[0].module, 'src/queue')
   assert.equal(grouped[0].commits, 3)
   assert.equal(grouped[0].lastSeen, '2026-09-25', 'lastSeen 不能是 undefined')
+})
+
+// ── 异步改造：事件循环不被 git 占住 / 超时与非零退出降级 ─────────────────
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** 假 git 的固定输出（一条需求号提交 + 一条特性合并）。 */
+const FAKE_LOG_RAW = '\u0001abc1234|2026-09-29|feat: 做点事（#5829）|HEAD -> master\nisomorph/views/A/index.tsx\n'
+const FAKE_MERGES = "def5678|2026-09-11|Merge branch 'feature/20260910-queue-record-5922'\n"
+const FAKE_DIFF = 'src/queue/list.tsx\nsrc/queue/log.tsx\n'
+
+/** 按参数分派 fake git 输出（async 版：每条命令先 await delayMs）。 */
+function fakeGit({ delayMs = 0, logRaw = FAKE_LOG_RAW, merges = FAKE_MERGES, diff = FAKE_DIFF, failDiffFor = [] } = {}) {
+  return async (file, args) => {
+    if (delayMs > 0) await sleep(delayMs)
+    if (args.includes('--merges')) return { stdout: merges }
+    if (args.includes('rev-parse')) return { stdout: 'abc1234deadbee\n' }
+    if (args.includes('diff')) {
+      const sha = args[args.length - 1]
+      if (failDiffFor.includes(sha)) throw Object.assign(new Error(`Command failed: git diff ${sha}\n fatal: bad object`), { code: 128 })
+      return { stdout: diff }
+    }
+    return { stdout: logRaw }
+  }
+}
+
+/** 采样事件循环最大 lag：每 sampleMs 看一次「这个 interval 迟到了多少」。 */
+async function measureMaxLag(run, { sampleMs = 10 } = {}) {
+  let expected = performance.now() + sampleMs
+  let maxLag = 0
+  const timer = setInterval(() => {
+    const now = performance.now()
+    const drift = now - expected
+    if (drift > maxLag) maxLag = drift
+    expected = now + sampleMs
+  }, sampleMs)
+  timer.unref?.()
+  try {
+    const value = await run()
+    // 让阻塞期间被挤住的采样回调补跑一次再收尾，否则最后一段阻塞可能漏测
+    await sleep(sampleMs * 3)
+    return { value, maxLag }
+  } finally {
+    clearInterval(timer)
+  }
+}
+
+test('异步扫描：假 git 每条 300ms，事件循环 max lag < 250ms（同步实现会 ≈300ms×N）', async () => {
+  const { value: scan, maxLag } = await measureMaxLag(() => scanGitRepo('/fake/root', { exec: fakeGit({ delayMs: 300 }) }))
+  assert.equal(scan.ok, true)
+  assert.equal(scan.commits, 1)
+  assert.equal(scan.numbered, 1, '提交信息里的 5829')
+  assert.equal(scan.mergeNumbered, 1, '分支名里的 5922')
+  assert.equal(scan.touches.length, 3, '1 个提交文件 + 2 个合并落地文件')
+  assert.equal(new Set(scan.touches.map((row) => row.requirementId)).size, 2)
+  assert.equal(scan.merges, 1)
+  assert.ok(maxLag < 250, `异步 exec 不应把事件循环卡住；实测 max lag ${Math.round(maxLag)}ms`)
+})
+
+test('变异自检：同一工作负载换成同步阻塞 exec（execFileSync 版本），lag 必须 > 250ms（证明上一条会红）', async () => {
+  // 用 execFileSync 起一个睡 300ms 的子进程：父进程整段阻塞，等价于改造前的同步实现
+  const blockFor300ms = () => {
+    execFileSync(process.execPath, ['-e', 'setTimeout(() => {}, 300)'], { stdio: 'ignore' })
+  }
+  // 同步 exec：先阻塞，再同步返回同样的假输出（与 fakeGit 的输入一一对应）
+  const syncExec = (file, args) => {
+    blockFor300ms()
+    if (args.includes('--merges')) return FAKE_MERGES
+    if (args.includes('rev-parse')) return 'abc1234deadbee\n'
+    if (args.includes('diff')) return FAKE_DIFF
+    return FAKE_LOG_RAW
+  }
+  const { value: scan, maxLag } = await measureMaxLag(() => scanGitRepo('/fake/root', { exec: syncExec, timeoutMs: 5000 }))
+  assert.equal(scan.ok, true, '同步 exec 也能扫出结果，只是把环卡住了')
+  assert.ok(maxLag > 250, `同步 exec 必须把事件循环卡住 > 250ms，否则上一条断言形同虚设；实测 ${Math.round(maxLag)}ms`)
+})
+
+test('超时降级：一条命令超时只让该仓库失败，不整轮抛错', async () => {
+  const never = () => new Promise(() => {})
+  const startedAt = Date.now()
+  const scan = await scanGitRepo('/fake/root', { exec: never, timeoutMs: 60 })
+  const elapsed = Date.now() - startedAt
+  assert.equal(scan.ok, false)
+  assert.match(scan.error, /超时/, '错误信息要说清是超时（可操作）')
+  assert.equal(scan.timedOut, true)
+  assert.ok(elapsed < 2000, `超时应该按 timeoutMs 收口，实测 ${elapsed}ms`)
+})
+
+test('非零退出降级：git log 失败返回 ok=false，不抛错', async () => {
+  const fail = async () => {
+    throw Object.assign(new Error('Command failed: git log\nfatal: not a git repository (or any of the parent directories): .git'), { code: 128 })
+  }
+  const scan = await scanGitRepo('/fake/root', { exec: fail })
+  assert.equal(scan.ok, false)
+  assert.match(scan.error, /不是 git 仓库/, '沿用旧口径，老调用方/老测试都认它')
+  assert.equal(scan.timedOut, false)
+})
+
+test('合并段单条 diff 失败：只跳过该合并并计数，不整轮抛错', async () => {
+  const exec = fakeGit({
+    merges: [
+      "aaaaaaaa|2026-09-11|Merge branch 'feature/20260910-queue-record-5922'",
+      "bbbbbbbb|2026-09-12|Merge branch 'feature/20260912-lost-found-5933'",
+    ].join('\n'),
+    failDiffFor: ['bbbbbbbb'],
+  })
+  const pass = await readMergeLandings('/fake/root', { exec })
+  assert.equal(pass.ok, true)
+  assert.equal(pass.landings.length, 1, '好的那个合并照样保留')
+  assert.equal(pass.landings[0].no, '5922')
+  assert.equal(pass.failedDiffs, 1, '坏对象要计数，别静默')
+})
+
+test('exec 可注入：同步返回纯字符串的旧假 exec 仍然可用', async () => {
+  const syncStringExec = (file, args) => {
+    if (args.includes('--merges')) return ''
+    if (args.includes('diff')) return ''
+    return FAKE_LOG_RAW
+  }
+  const scan = await scanGitRepo('/fake/root', { exec: syncStringExec })
+  assert.equal(scan.ok, true)
+  assert.equal(scan.commits, 1)
+  assert.equal(scan.touches[0].requirementId, '5829')
+})
+
+test('gitHead：注入假 git 拿 HEAD；失败降级为 null', async () => {
+  assert.equal(await gitHead('/fake/root', { exec: async () => ({ stdout: ' abc1234\n' }) }), 'abc1234')
+  assert.equal(await gitHead('/fake/root', { exec: () => { throw new Error('boom') } }), null)
 })

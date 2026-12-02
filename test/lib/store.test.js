@@ -10,10 +10,10 @@ import assert from 'node:assert/strict'
 import { existsSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
-import { setMeta } from '../lib/db.js'
-import { dateInTz } from '../lib/paths.js'
-import { SCHEMA_VERSION } from '../lib/schema.js'
-import { Store } from '../lib/store.js'
+import { setMeta } from '../../lib/db.js'
+import { dateInTz } from '../../lib/paths.js'
+import { SCHEMA_VERSION } from '../../lib/schema.js'
+import { Store } from '../../lib/store.js'
 import {
   at,
   evHeader,
@@ -25,7 +25,7 @@ import {
   useTempHome,
   writeFixture,
   writeSessionFrames,
-} from './helpers.js'
+} from '../helpers.js'
 
 const TA = at('2026-03-01T02:00:00Z') // 上海 2026-03-01 10:00
 const TB = at('2026-03-02T02:00:00Z') // 上海 2026-03-02 10:00
@@ -643,7 +643,7 @@ test('store: candidateProjects 合并 库内 + 工作区扫描 + 宿主工作区
   writeFixture(join(tmp.workRoot, 'alpha'), 'package.json', '{}')
   store.upsertProject({ id: 'spms', name: 'SPMS' })
 
-  const candidates = store.candidateProjects(null)
+  const candidates = await store.candidateProjects(null)
   const byId = new Map(candidates.map((c) => [c.id, c]))
   assert.ok(byId.has('spms'))
   assert.equal(byId.get('spms').source, 'db')
@@ -651,9 +651,9 @@ test('store: candidateProjects 合并 库内 + 工作区扫描 + 宿主工作区
   assert.equal(byId.get('other').name, '别的项目')
   assert.equal(byId.get('third').source, 'session-cache')
 
-  const withCwd = store.candidateProjects(tmp.workRoot)
+  const withCwd = await store.candidateProjects(tmp.workRoot)
   assert.equal(withCwd.find((c) => c.id === 'alpha').source, 'workspace')
-  assert.equal(store.candidateProjects(tmp.workRoot, { limit: 1 }).length, 1)
+  assert.equal((await store.candidateProjects(tmp.workRoot, { limit: 1 })).length, 1)
   // 去重：同一个 id 只出现一次
   assert.equal(new Set(candidates.map((c) => c.id)).size, candidates.length)
 
